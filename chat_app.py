@@ -79,7 +79,7 @@ def classify_batch(messages, api_key, keywords=""):
         return [{'relevancia': 'irrelevant', 'categoria': 'N/A', 'resumen': ''} for _ in messages]
 
 def process_chat(file):
-    """Load, clean, classify messages in batch and return a pandas DataFrame."""
+    """Load, clean, classify messages in chunks and return a pandas DataFrame."""
     api_key = os.getenv("GEMINI_API_KEY")
     if not api_key:
         st.error("Gemini API key not found. Set GEMINI_API_KEY env var or provide it in the UI.")
@@ -97,12 +97,31 @@ def process_chat(file):
 
     keywords = st.session_state.get("keywords_input", "")
     
-    with st.spinner(f"Classifying {len(messages)} messages in batch..."):
-        classification_results = classify_batch(messages, api_key, keywords)
+    # Chunking logic
+    CHUNK_SIZE = 20
+    chunks = [messages[i:i + CHUNK_SIZE] for i in range(0, len(messages), CHUNK_SIZE)]
+    
+    all_classification_results = []
+    progress_bar = st.progress(0)
+    status_text = st.empty()
+    
+    for i, chunk in enumerate(chunks):
+        status_text.text(f"Processing batch {i+1}/{len(chunks)}...")
+        batch_results = classify_batch(chunk, api_key, keywords)
+        all_classification_results.extend(batch_results)
+        progress_bar.progress((i + 1) / len(chunks))
+        # Small delay to be nice to the API
+        time.sleep(0.5)
+        
+    status_text.empty()
     
     # Combine messages with results
     final_data = []
-    for msg, info in zip(messages, classification_results):
+    # Ensure lengths match (they should, but safety first)
+    min_len = min(len(messages), len(all_classification_results))
+    for i in range(min_len):
+        msg = messages[i]
+        info = all_classification_results[i]
         final_data.append({
             "Message": msg,
             "Relevancia": info["relevancia"],
