@@ -48,32 +48,34 @@ def classify_batch(messages, api_key, keywords=""):
     """
     # Default error result for the whole batch
     error_result = [{'relevancia': 'Error', 'categoria': 'Fallo API', 'resumen': 'Lote fallido por error de red/cuota'} for _ in messages]
-
+    
     try:
         genai.configure(api_key=api_key)
         model = genai.GenerativeModel('gemini-2.5-flash')
         
         numbered_messages = "\n".join([f"{i+1}. {msg}" for i, msg in enumerate(messages)])
         
+        # Simplified prompt focusing on category and relevance
         prompt = (
             "You are an AI assistant that classifies WhatsApp messages. "
             "I will provide a list of messages. For each message, determine if it is relevant to the provided keywords, "
-            "assign a concise category (e.g., 'Logística', 'Queja', 'Social', 'Solicitud', 'Información'), and provide a very concise summary (max 8 words).\n"
+            "and assign a concise category (e.g., 'Logística', 'Queja', 'Social', 'Solicitud', 'Información').\n"
             f"Keywords: {keywords}\n\n"
             "Messages:\n"
             f"{numbered_messages}\n\n"
             "Return the result as a STRICT JSON list of objects. Do not include any markdown formatting, backticks, or extra text. "
-            "Each object must have keys: 'relevancia' (relevant/irrelevant), 'categoria', and 'resumen'. "
-            "Ensure the JSON is valid and the list length matches the number of messages."
+            "Each object must have keys: 'relevancia' (relevant/irrelevant), 'categoria'."
         )
         
         try:
             response = model.generate_content(prompt, generation_config={'temperature': 0.0, 'response_mime_type': 'application/json'})
-        except Exception as e:
-            # If generation fails (e.g. 429), return error result immediately
+        except Exception:
+            # Generation failed (e.g., 429 Too Many Requests)
             return error_result
         
         text_response = response.text.strip()
+        
+        # Clean possible markdown fences
         if text_response.startswith("```json"):
             text_response = text_response[7:]
         if text_response.startswith("```"):
@@ -84,15 +86,16 @@ def classify_batch(messages, api_key, keywords=""):
         try:
             results = json.loads(text_response)
         except json.JSONDecodeError:
+            # Attempt to extract JSON array manually
             start = text_response.find('[')
             end = text_response.rfind(']')
             if start != -1 and end != -1:
                 try:
                     results = json.loads(text_response[start:end+1])
-                except:
-                    return [{'relevancia': 'irrelevant', 'categoria': 'Error', 'resumen': 'JSON Parse Error'} for _ in messages]
+                except Exception:
+                    return error_result
             else:
-                return [{'relevancia': 'irrelevant', 'categoria': 'Error', 'resumen': 'Invalid Response'} for _ in messages]
+                return error_result
         
         sanitized_results = []
         for item in results:
@@ -102,17 +105,17 @@ def classify_batch(messages, api_key, keywords=""):
             sanitized_results.append({
                 'relevancia': relevancia,
                 'categoria': item.get('categoria', 'N/A'),
-                'resumen': item.get('resumen', '')
+                'resumen': ''  # Empty resumen since we're not requesting it
             })
             
+        # Pad if needed
         if len(sanitized_results) < len(messages):
             for _ in range(len(messages) - len(sanitized_results)):
                 sanitized_results.append({'relevancia': 'irrelevant', 'categoria': 'N/A', 'resumen': ''})
                 
         return sanitized_results
 
-    except Exception as e:
-        # Catch-all for any other errors
+    except Exception:
         return error_result
 
 def process_chat(file):
@@ -148,7 +151,7 @@ def process_chat(file):
         future_to_chunk = {executor.submit(classify_batch, chunk, api_key, keywords): i for i, chunk in enumerate(chunks)}
         
         completed_count = 0
-        results_dict = {} # Store by index to preserve order
+        results_dict = {}  # Store by index to preserve order
         
         for future in concurrent.futures.as_completed(future_to_chunk):
             chunk_index = future_to_chunk[future]
@@ -157,7 +160,7 @@ def process_chat(file):
                 results_dict[chunk_index] = batch_results
             except Exception as exc:
                 st.error(f"Batch {chunk_index} generated an exception: {exc}")
-                results_dict[chunk_index] = [{'relevancia': 'irrelevant', 'categoria': 'Error', 'resumen': 'Exception'} for _ in chunks[chunk_index]]
+                results_dict[chunk_index] = [{'relevancia': 'Error', 'categoria': 'Fallo API', 'resumen': 'Exception'} for _ in chunks[chunk_index]]
             
             completed_count += 1
             progress_bar.progress(completed_count / len(chunks))
@@ -184,15 +187,20 @@ def process_chat(file):
         
     df = pd.DataFrame(final_data)
     
+    # Apply LOCAL keyword filtering (not dependent on AI quota)
     if keywords:
         keyword_list = [k.strip().lower() for k in keywords.split(',') if k.strip()]
         if keyword_list:
-            mask = df.apply(lambda row: any(k in str(row['Message']).lower() or 
-                                          k in str(row['Categoria']).lower() or 
-                                          k in str(row['Resumen']).lower() 
-                                          for k in keyword_list), axis=1)
+            mask = df.apply(lambda row: any(
+                k in str(row['Message']).lower() or
+                k in str(row['Categoria']).lower() or
+                k in str(row['Resumen']).lower()
+                for k in keyword_list), axis=1)
             df = df[mask]
-            
+    else:
+        # No keywords provided; return empty DataFrame as requested
+        df = pd.DataFrame()
+
     return df
 
 def main():
