@@ -7,16 +7,42 @@ import streamlit as st
 import google.generativeai as genai
 
 def load_and_clean_chat(file_path):
-    """Load a WhatsApp chat export (.txt) and strip metadata, returning a list of messages."""
+    """Load a WhatsApp chat export (.txt) and parse it robustly.
+    Handles multi-line messages and system messages.
+    Returns a list of message strings (content only).
+    """
     messages = []
-    pattern = re.compile(r'^\d{1,2}/\d{1,2}/\d{2,4},\s\d{1,2}:\d{2}\s[APMapm]{2}\s-\s[^:]+:\s')
+    # Regex to match standard WhatsApp message start: "dd/mm/yy, hh:mm - Sender: Message"
+    # Adjust regex based on your specific locale format if needed.
+    # This pattern assumes: Date, Time - Sender: Message
+    pattern = re.compile(r'^(\d{1,2}/\d{1,2}/\d{2,4}, \d{1,2}:\d{2}\s?[APMapm]*) - ([^:]+): (.+)$')
+    
+    current_message = None
+    
     with open(file_path, encoding='utf-8') as f:
         for line in f:
             line = line.strip()
             if not line:
                 continue
-            cleaned = pattern.sub('', line)
-            messages.append(cleaned)
+            
+            match = pattern.match(line)
+            if match:
+                # If we have a previous message accumulating, save it
+                if current_message:
+                    messages.append(current_message)
+                
+                # Start a new message (extracting just the content part)
+                # Group 1: Timestamp, Group 2: Sender, Group 3: Message
+                current_message = match.group(3)
+            else:
+                # If line doesn't match start pattern, it's likely a continuation of the previous message
+                if current_message:
+                    current_message += " " + line
+                    
+    # Append the last message
+    if current_message:
+        messages.append(current_message)
+        
     return messages
 
 def classify_batch(messages, api_key, keywords=""):
@@ -92,7 +118,7 @@ def process_chat(file):
     os.remove(temp_path)
     
     if not messages:
-        st.warning("No messages found in the file.")
+        st.warning("No messages found in the file (or parsing failed). Check file format.")
         return pd.DataFrame()
 
     keywords = st.session_state.get("keywords_input", "")
