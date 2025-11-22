@@ -16,39 +16,57 @@ def load_and_clean_chat(file_path):
     # 1. "dd/mm/yy, hh:mm - Sender: Message" (Android/standard)
     # 2. "[dd/mm/yy, hh:mm:ss] Sender: Message" (iOS)
     # 3. "dd/mm/yyyy, hh:mm a.m./p.m. - Sender: Message"
+    # 4. "dd/mm/yyyy, hh:mm AM/PM - Sender: Message" (Sample Chat format)
     patterns = [
         re.compile(r'^(\d{1,2}/\d{1,2}/\d{2,4}, \d{1,2}:\d{2}\s?[APMapm]*) - ([^:]+): (.+)$'),
         re.compile(r'^\[(\d{1,2}/\d{1,2}/\d{2,4}, \d{1,2}:\d{2}:\d{2})\] ([^:]+): (.+)$'),
-        re.compile(r'^(\d{1,2}/\d{1,2}/\d{2,4}, \d{1,2}:\d{2}\s?[a-zA-Z.]*) - ([^:]+): (.+)$')
+        re.compile(r'^(\d{1,2}/\d{1,2}/\d{2,4}, \d{1,2}:\d{2}\s?[a-zA-Z.]*) - ([^:]+): (.+)$'),
+        re.compile(r'^(\d{1,2}/\d{1,2}/\d{4}, \d{1,2}:\d{2}\s?[APMapm]{2}) - ([^:]+): (.+)$')
     ]
     
     current_message = None
     
-    with open(file_path, encoding='utf-8') as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
+    # Use utf-8-sig to handle BOM if present
+    with open(file_path, encoding='utf-8-sig') as f:
+        lines = f.readlines()
+        
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        
+        match = None
+        for pattern in patterns:
+            m = pattern.match(line)
+            if m:
+                match = m
+                break
+        
+        if match:
+            # Found a new message start
+            if current_message:
+                messages.append(current_message)
             
-            match = None
-            for pattern in patterns:
-                m = pattern.match(line)
-                if m:
-                    match = m
-                    break
-            
-            if match:
-                # Found a new message start
-                if current_message:
-                    messages.append(current_message)
+            # Extract message content (always the last group in our patterns)
+            current_message = match.group(match.lastindex)
+        else:
+            # Heuristic Fallback: If line looks like a message but regex failed
+            # Check for " - " and ": " structure
+            if " - " in line and ": " in line:
+                parts = line.split(" - ", 1)
+                if len(parts) == 2:
+                    subparts = parts[1].split(": ", 1)
+                    if len(subparts) == 2:
+                        # Likely a message
+                        if current_message:
+                            messages.append(current_message)
+                        current_message = subparts[1]
+                        continue
+
+            # Continuation of previous message
+            if current_message:
+                current_message += " " + line
                 
-                # Extract message content (always the last group in our patterns)
-                current_message = match.group(match.lastindex)
-            else:
-                # Continuation of previous message
-                if current_message:
-                    current_message += " " + line
-                    
     if current_message:
         messages.append(current_message)
         
@@ -136,11 +154,17 @@ def process_chat(file):
     with open(temp_path, "wb") as f:
         f.write(file.getbuffer())
     messages = load_and_clean_chat(temp_path)
-    os.remove(temp_path)
     
+    # Debug: Check if messages were found
     if not messages:
-        st.warning("No messages found in the file (or parsing failed). Check file format.")
+        st.error("No messages found! Here are the first 5 lines of the file for debugging:")
+        with open(temp_path, encoding='utf-8-sig', errors='replace') as f:
+            head = [next(f).strip() for _ in range(5)]
+        st.code("\n".join(head))
+        os.remove(temp_path)
         return pd.DataFrame()
+        
+    os.remove(temp_path)
 
     keywords = st.session_state.get("keywords_input", "")
     
