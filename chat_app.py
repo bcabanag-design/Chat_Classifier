@@ -46,6 +46,9 @@ def classify_batch(messages, api_key, keywords=""):
     """Classify a list of WhatsApp messages using Gemini in a single batch call.
     Returns a list of dicts with keys: 'relevancia', 'categoria', 'resumen'.
     """
+    # Default error result for the whole batch
+    error_result = [{'relevancia': 'Error', 'categoria': 'Fallo API', 'resumen': 'Lote fallido por error de red/cuota'} for _ in messages]
+
     try:
         genai.configure(api_key=api_key)
         model = genai.GenerativeModel('gemini-2.5-flash')
@@ -60,13 +63,15 @@ def classify_batch(messages, api_key, keywords=""):
             "Messages:\n"
             f"{numbered_messages}\n\n"
             "Return the result as a STRICT JSON list of objects. Do not include any markdown formatting, backticks, or extra text. "
-            "Each object must have keys: 'relevancia' (relevant/irrelevant), 'categoria', and 'resumen'."
+            "Each object must have keys: 'relevancia' (relevant/irrelevant), 'categoria', and 'resumen'. "
+            "Ensure the JSON is valid and the list length matches the number of messages."
         )
         
         try:
             response = model.generate_content(prompt, generation_config={'temperature': 0.0, 'response_mime_type': 'application/json'})
-        except:
-            response = model.generate_content(prompt, generation_config={'temperature': 0.0})
+        except Exception as e:
+            # If generation fails (e.g. 429), return error result immediately
+            return error_result
         
         text_response = response.text.strip()
         if text_response.startswith("```json"):
@@ -107,8 +112,8 @@ def classify_batch(messages, api_key, keywords=""):
         return sanitized_results
 
     except Exception as e:
-        # st.error(f"Batch classification error: {e}") # Suppress individual errors in parallel mode to avoid UI clutter
-        return [{'relevancia': 'irrelevant', 'categoria': 'Error', 'resumen': str(e)} for _ in messages]
+        # Catch-all for any other errors
+        return error_result
 
 def process_chat(file):
     """Load, clean, classify messages in PARALLEL chunks and return a pandas DataFrame."""
