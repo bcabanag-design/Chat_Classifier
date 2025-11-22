@@ -8,14 +8,19 @@ import google.generativeai as genai
 
 def load_and_clean_chat(file_path):
     """Load a WhatsApp chat export (.txt) and parse it robustly.
-    Handles multi-line messages and system messages.
+    Handles multiple timestamp formats, multi-line messages, and system messages.
     Returns a list of message strings (content only).
     """
     messages = []
-    # Regex to match standard WhatsApp message start: "dd/mm/yy, hh:mm - Sender: Message"
-    # Adjust regex based on your specific locale format if needed.
-    # This pattern assumes: Date, Time - Sender: Message
-    pattern = re.compile(r'^(\d{1,2}/\d{1,2}/\d{2,4}, \d{1,2}:\d{2}\s?[APMapm]*) - ([^:]+): (.+)$')
+    # Regex patterns for common WhatsApp formats:
+    # 1. "dd/mm/yy, hh:mm - Sender: Message" (Android/standard)
+    # 2. "[dd/mm/yy, hh:mm:ss] Sender: Message" (iOS)
+    # 3. "dd/mm/yyyy, hh:mm a.m./p.m. - Sender: Message"
+    patterns = [
+        re.compile(r'^(\d{1,2}/\d{1,2}/\d{2,4}, \d{1,2}:\d{2}\s?[APMapm]*) - ([^:]+): (.+)$'),
+        re.compile(r'^\[(\d{1,2}/\d{1,2}/\d{2,4}, \d{1,2}:\d{2}:\d{2})\] ([^:]+): (.+)$'),
+        re.compile(r'^(\d{1,2}/\d{1,2}/\d{2,4}, \d{1,2}:\d{2}\s?[a-zA-Z.]*) - ([^:]+): (.+)$')
+    ]
     
     current_message = None
     
@@ -25,21 +30,25 @@ def load_and_clean_chat(file_path):
             if not line:
                 continue
             
-            match = pattern.match(line)
+            match = None
+            for pattern in patterns:
+                m = pattern.match(line)
+                if m:
+                    match = m
+                    break
+            
             if match:
-                # If we have a previous message accumulating, save it
+                # Found a new message start
                 if current_message:
                     messages.append(current_message)
                 
-                # Start a new message (extracting just the content part)
-                # Group 1: Timestamp, Group 2: Sender, Group 3: Message
-                current_message = match.group(3)
+                # Extract message content (always the last group in our patterns)
+                current_message = match.group(match.lastindex)
             else:
-                # If line doesn't match start pattern, it's likely a continuation of the previous message
+                # Continuation of previous message
                 if current_message:
                     current_message += " " + line
                     
-    # Append the last message
     if current_message:
         messages.append(current_message)
         
@@ -53,7 +62,6 @@ def classify_batch(messages, api_key, keywords=""):
         genai.configure(api_key=api_key)
         model = genai.GenerativeModel('gemini-2.5-flash')
         
-        # Prepare the messages as a numbered list
         numbered_messages = "\n".join([f"{i+1}. {msg}" for i, msg in enumerate(messages)])
         
         prompt = (
@@ -63,23 +71,39 @@ def classify_batch(messages, api_key, keywords=""):
             f"Keywords: {keywords}\n\n"
             "Messages:\n"
             f"{numbered_messages}\n\n"
-            "Return the result as a JSON list of objects, where each object corresponds to a message in order. "
-            "Each object must have keys: 'relevancia' (relevant/irrelevant), 'categoria', and 'resumen'. "
-            "Do not include markdown formatting like ```json."
+            "Return the result as a STRICT JSON list of objects. Do not include any markdown formatting, backticks, or extra text. "
+            "Each object must have keys: 'relevancia' (relevant/irrelevant), 'categoria', and 'resumen'."
         )
         
-        response = model.generate_content(prompt, generation_config={'temperature': 0.0})
+        # Request JSON response type if supported, otherwise rely on prompt
+        try:
+            response = model.generate_content(prompt, generation_config={'temperature': 0.0, 'response_mime_type': 'application/json'})
+        except:
+            response = model.generate_content(prompt, generation_config={'temperature': 0.0})
         
-        # Clean response text to ensure valid JSON
         text_response = response.text.strip()
+        # Fallback cleanup if model ignores strict JSON instruction
         if text_response.startswith("```json"):
             text_response = text_response[7:]
+        if text_response.startswith("```"):
+            text_response = text_response[3:]
         if text_response.endswith("```"):
             text_response = text_response[:-3]
+            
+        try:
+            results = json.loads(text_response)
+        except json.JSONDecodeError:
+            # If simple load fails, try to find the list bracket
+            start = text_response.find('[')
+            end = text_response.rfind(']')
+            if start != -1 and end != -1:
+                try:
+                    results = json.loads(text_response[start:end+1])
+                except:
+                    return [{'relevancia': 'irrelevant', 'categoria': 'Error', 'resumen': 'JSON Parse Error'} for _ in messages]
+            else:
+                return [{'relevancia': 'irrelevant', 'categoria': 'Error', 'resumen': 'Invalid Response'} for _ in messages]
         
-        results = json.loads(text_response)
-        
-        # Validate and sanitize results
         sanitized_results = []
         for item in results:
             relevancia = str(item.get('relevancia', '')).lower()
@@ -91,9 +115,7 @@ def classify_batch(messages, api_key, keywords=""):
                 'resumen': item.get('resumen', '')
             })
             
-        # Ensure we have a result for every message
         if len(sanitized_results) < len(messages):
-            # Pad with defaults if necessary
             for _ in range(len(messages) - len(sanitized_results)):
                 sanitized_results.append({'relevancia': 'irrelevant', 'categoria': 'N/A', 'resumen': ''})
                 
@@ -101,8 +123,7 @@ def classify_batch(messages, api_key, keywords=""):
 
     except Exception as e:
         st.error(f"Batch classification error: {e}")
-        # Return defaults for all messages on error
-        return [{'relevancia': 'irrelevant', 'categoria': 'N/A', 'resumen': ''} for _ in messages]
+        return [{'relevancia': 'irrelevant', 'categoria': 'Error', 'resumen': str(e)} for _ in messages]
 
 def process_chat(file):
     """Load, clean, classify messages in chunks and return a pandas DataFrame."""
@@ -123,8 +144,8 @@ def process_chat(file):
 
     keywords = st.session_state.get("keywords_input", "")
     
-    # Chunking logic
-    CHUNK_SIZE = 20
+    # Chunking logic - Reduced size for stability
+    CHUNK_SIZE = 10
     chunks = [messages[i:i + CHUNK_SIZE] for i in range(0, len(messages), CHUNK_SIZE)]
     
     all_classification_results = []
@@ -136,14 +157,11 @@ def process_chat(file):
         batch_results = classify_batch(chunk, api_key, keywords)
         all_classification_results.extend(batch_results)
         progress_bar.progress((i + 1) / len(chunks))
-        # Small delay to be nice to the API
         time.sleep(0.5)
         
     status_text.empty()
     
-    # Combine messages with results
     final_data = []
-    # Ensure lengths match (they should, but safety first)
     min_len = min(len(messages), len(all_classification_results))
     for i in range(min_len):
         msg = messages[i]
@@ -157,7 +175,6 @@ def process_chat(file):
         
     df = pd.DataFrame(final_data)
     
-    # Filter by keywords if provided
     if keywords:
         keyword_list = [k.strip().lower() for k in keywords.split(',') if k.strip()]
         if keyword_list:
