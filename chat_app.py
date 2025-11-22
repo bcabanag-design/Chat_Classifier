@@ -1,6 +1,7 @@
 import re
 import os
 import time
+import json
 import pandas as pd
 import streamlit as st
 import google.generativeai as genai
@@ -18,80 +19,128 @@ def load_and_clean_chat(file_path):
             messages.append(cleaned)
     return messages
 
-def classify_message(message, api_key, keywords=""):
-    """Classify a WhatsApp message using Gemini and return structured info.
-    Returns a dict with keys:
-        - relevancia: "relevant" or "irrelevant"
-        - categoria: short category label (or "N/A")
-        - resumen: one-sentence summary of the message
-    The optional *keywords* string (comma-separated) is included in the prompt to guide relevance.
+def classify_batch(messages, api_key, keywords=""):
+    """Classify a list of WhatsApp messages using Gemini in a single batch call.
+    Returns a list of dicts with keys: 'relevancia', 'categoria', 'resumen'.
     """
     try:
         genai.configure(api_key=api_key)
         model = genai.GenerativeModel('gemini-2.5-flash')
+        
+        # Prepare the messages as a numbered list
+        numbered_messages = "\n".join([f"{i+1}. {msg}" for i, msg in enumerate(messages)])
+        
         prompt = (
             "You are an AI assistant that classifies WhatsApp messages. "
-            "Given the following message, determine if it is relevant to the provided keywords, assign a concise category, and provide a one-sentence summary. "
-            "Return the result as a JSON object with keys 'relevancia', 'categoria', and 'resumen'.\n"
-            f"Keywords: {keywords}\n"
-            f"Message: {message}"
+            "I will provide a list of messages. For each message, determine if it is relevant to the provided keywords, "
+            "assign a concise category (e.g., 'Logística', 'Queja', 'Social', 'Solicitud', 'Información'), and provide a very concise summary (max 8 words).\n"
+            f"Keywords: {keywords}\n\n"
+            "Messages:\n"
+            f"{numbered_messages}\n\n"
+            "Return the result as a JSON list of objects, where each object corresponds to a message in order. "
+            "Each object must have keys: 'relevancia' (relevant/irrelevant), 'categoria', and 'resumen'. "
+            "Do not include markdown formatting like ```json."
         )
+        
         response = model.generate_content(prompt, generation_config={'temperature': 0.0})
-        import json, re as _re
-        json_match = _re.search(r'\{.*?\}', response.text, _re.DOTALL)
-        if json_match:
-            result = json.loads(json_match.group())
-            relevancia = str(result.get('relevancia', '')).lower()
-            categoria = result.get('categoria', '') or 'N/A'
-            resumen = result.get('resumen', '') or ''
+        
+        # Clean response text to ensure valid JSON
+        text_response = response.text.strip()
+        if text_response.startswith("```json"):
+            text_response = text_response[7:]
+        if text_response.endswith("```"):
+            text_response = text_response[:-3]
+        
+        results = json.loads(text_response)
+        
+        # Validate and sanitize results
+        sanitized_results = []
+        for item in results:
+            relevancia = str(item.get('relevancia', '')).lower()
             if relevancia not in ('relevant', 'irrelevant'):
                 relevancia = 'irrelevant'
-            return {'relevancia': relevancia, 'categoria': categoria, 'resumen': resumen}
-        return {'relevancia': 'irrelevant', 'categoria': 'N/A', 'resumen': ''}
+            sanitized_results.append({
+                'relevancia': relevancia,
+                'categoria': item.get('categoria', 'N/A'),
+                'resumen': item.get('resumen', '')
+            })
+            
+        # Ensure we have a result for every message
+        if len(sanitized_results) < len(messages):
+            # Pad with defaults if necessary
+            for _ in range(len(messages) - len(sanitized_results)):
+                sanitized_results.append({'relevancia': 'irrelevant', 'categoria': 'N/A', 'resumen': ''})
+                
+        return sanitized_results
+
     except Exception as e:
-        st.error(f"Classification error: {e}")
-        return {'relevancia': 'irrelevant', 'categoria': 'N/A', 'resumen': ''}
+        st.error(f"Batch classification error: {e}")
+        # Return defaults for all messages on error
+        return [{'relevancia': 'irrelevant', 'categoria': 'N/A', 'resumen': ''} for _ in messages]
 
 def process_chat(file):
-    """Load, clean, classify each message and return a pandas DataFrame with results."""
+    """Load, clean, classify messages in batch and return a pandas DataFrame."""
     api_key = os.getenv("GEMINI_API_KEY")
     if not api_key:
         st.error("Gemini API key not found. Set GEMINI_API_KEY env var or provide it in the UI.")
         return pd.DataFrame()
+        
     temp_path = f"temp_{int(time.time())}.txt"
     with open(temp_path, "wb") as f:
         f.write(file.getbuffer())
     messages = load_and_clean_chat(temp_path)
     os.remove(temp_path)
+    
+    if not messages:
+        st.warning("No messages found in the file.")
+        return pd.DataFrame()
+
     keywords = st.session_state.get("keywords_input", "")
-    results = []
-    progress = st.progress(0)
-    for i, msg in enumerate(messages):
-        info = classify_message(msg, api_key, keywords)
-        results.append({
+    
+    with st.spinner(f"Classifying {len(messages)} messages in batch..."):
+        classification_results = classify_batch(messages, api_key, keywords)
+    
+    # Combine messages with results
+    final_data = []
+    for msg, info in zip(messages, classification_results):
+        final_data.append({
             "Message": msg,
             "Relevancia": info["relevancia"],
             "Categoria": info["categoria"],
             "Resumen": info["resumen"]
         })
-        progress.progress((i + 1) / len(messages))
-    return pd.DataFrame(results)
+        
+    df = pd.DataFrame(final_data)
+    
+    # Filter by keywords if provided
+    if keywords:
+        keyword_list = [k.strip().lower() for k in keywords.split(',') if k.strip()]
+        if keyword_list:
+            mask = df.apply(lambda row: any(k in str(row['Message']).lower() or 
+                                          k in str(row['Categoria']).lower() or 
+                                          k in str(row['Resumen']).lower() 
+                                          for k in keyword_list), axis=1)
+            df = df[mask]
+            
+    return df
 
 def main():
-    st.title("WhatsApp Chat Classifier (Gemini)")
-        # Check for API key in environment; if not present, ask user
+    st.title("WhatsApp Chat Classifier (Gemini Batch)")
+    
+    # Check for API key in environment; if not present, ask user
     if not os.getenv("GEMINI_API_KEY"):
         api_key_input = st.text_input("Gemini API Key", type="password")
         if api_key_input:
             os.environ["GEMINI_API_KEY"] = api_key_input
     else:
         st.info("Using GEMINI_API_KEY from environment")
+        
     keywords_input = st.text_input("Palabras Clave de Interes (separadas por comas)", value="")
     st.session_state["keywords_input"] = keywords_input
+    
     uploaded_file = st.file_uploader("Upload WhatsApp .txt export", type=["txt"])
     if uploaded_file is not None:
-        with st.spinner("Processing..."):
-            df = process_chat(uploaded_file)
+        df = process_chat(uploaded_file)
         if not df.empty:
             st.subheader("Classification Results")
             st.dataframe(df)
